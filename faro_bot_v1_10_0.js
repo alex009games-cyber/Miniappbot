@@ -1,0 +1,1407 @@
+/**
+ * FaroBot v1.10.0  (основа — 1.4.0, без турбо)
+ *
+ * Вставь в консоль (Eruda) на странице Faro. Появится плавающая панель:
+ *   START / STOP, выбор скорости, переключатели автоматизаций, статистика, лог.
+ *
+ * Что умеет:
+ *  - Harvest: цепочки + бомбы, ждёт анимацию фишек (нет ошибок 409)
+ *  - Авто-раунды: сам заходит в новый раунд (join), можно с x2-очками
+ *  - Автосессия: при 401 сам обновляет токен (через Telegram initData)
+ *  - Daily, Фарм (старт/клейм станций), Задания (claim), Колесо (бесплатные спины)
+ *  - Watchdog, повтор при ошибках с паузой, "не засыпать" (wake lock)
+ *  - Лимиты: по ходам и по минутам
+ *  - Реклама за билеты (Harvest): нажимает кнопку «Watch ad», показ и зачёт делает приложение
+ *  - Блок ссылок: запрещает переходы в браузер/Telegram (реклама Adsgram работает)
+ *  - Топы Harvest (сутки/неделя/месяц): награды по местам, кто на каком месте и сколько очков
+ *  - Умные билеты: тратит сгорающие (00:00 UTC), бережёт постоянные, ждёт пополнения
+ *  - Новый интерфейс в стиле Rayfield/Tokyo: вкладки, переключатели, слайдеры, темы
+ *  - Реклама: переключатель «Реклама» сам нажимает кнопку «Watch ad» в задании
+ *    (откройте задание с рекламой; показ и засчитывание делает само приложение)
+ *
+ * Консоль: __FARO_BOT__.start() / .stop() / .status() / .speed("safe|normal|fast")
+ */
+(function () {
+  "use strict";
+  const VERSION = "1.10.0";
+  const TAG = "[FaroBot]";
+
+  // убрать предыдущий экземпляр
+  try { if (window.__FARO_BOT__ && window.__FARO_BOT__.stop) window.__FARO_BOT__.stop(); } catch (e) {}
+  try { var oldPanel = document.getElementById("faro-bot-panel"); if (oldPanel) oldPanel.remove(); } catch (e) {}
+
+  // ---------- настройки ----------
+  const SPEEDS = {
+    safe:   { delayMin: 800, delayMax: 1600, thinkMin: 250, thinkMax: 700 },
+    normal: { delayMin: 300, delayMax: 600,  thinkMin: 80,  thinkMax: 200 },
+    fast:   { delayMin: 120, delayMax: 300,  thinkMin: 20,  thinkMax: 80 },
+  };
+  const SPEED_LABELS = { safe: "Медленно", normal: "Норм", fast: "Быстро" };
+
+  const cfg = {
+    enabled: false,
+    speed: "fast",
+    minChain: 3,
+    diagonal: true,
+    preferCoins: true,
+    preferLong: true,
+    // автоматизации (переключатели на панели)
+    useBombs: true,
+    autoJoin: true,
+    useDouble: true,
+    autoDaily: true,
+    autoFarm: true,
+    autoTasks: true,
+    autoWheel: true,
+    autoSession: true,
+    wakeLock: true,
+    autoAds: false,
+    autoTicketAds: false,
+    adStopAt: 0,
+    linkGuard: true,
+    smartTickets: true,
+    keepPermanent: true,
+    reserveTickets: 0,
+    // лимиты (0 = без лимита)
+    maxMoves: 0,
+    maxMinutes: 0,
+    // прочее
+    autoResume: true,
+    reloadOnStuck: false, // перезагружать страницу при зависании (нужен автоинжектор скрипта)
+    log: true,
+  };
+  Object.assign(cfg, SPEEDS.fast);
+
+  const TOGGLES = [
+    ["useBombs", "Бомбы"], ["autoJoin", "Авто-раунды"], ["useDouble", "x2 очки"],
+    ["autoDaily", "Daily"], ["autoFarm", "Фарм"], ["autoTasks", "Задания"],
+    ["autoWheel", "Колесо"], ["autoSession", "Автосессия"], ["wakeLock", "Не засыпать"], ["autoAds", "Реклама"],
+  ];
+  const PERSIST = TOGGLES.map(function (t) { return t[0]; }).concat(["speed", "maxMoves", "maxMinutes", "autoResume", "reloadOnStuck", "smartTickets", "keepPermanent", "reserveTickets", "autoTicketAds", "adStopAt", "linkGuard"]);
+
+  function loadCfg() {
+    try {
+      var o = JSON.parse(localStorage.getItem("faroBot:cfg") || "null");
+      if (o) PERSIST.forEach(function (k) { if (k in o) cfg[k] = o[k]; });
+      if (SPEEDS[cfg.speed]) Object.assign(cfg, SPEEDS[cfg.speed]);
+    } catch (e) {}
+  }
+  function saveCfg() {
+    try {
+      var o = {}; PERSIST.forEach(function (k) { o[k] = cfg[k]; });
+      localStorage.setItem("faroBot:cfg", JSON.stringify(o));
+    } catch (e) {}
+  }
+  loadCfg();
+
+  // ---------- состояние ----------
+  let token = null;
+  let deadToken = null;
+  let lastHarvest = null;
+  let busy = false, stopFlag = false, timer = null;
+  let lastError = "";
+  let errStreak = 0, failStreak = 0;
+  let waitHit = false, lastMoveAt = 0, fallMs = 600, margin = 30;
+  let joinBlockedUntil = 0;
+  let lastTickets = null, waitReason = "", refetchAfterBlock = false, gateActive = false, gateRefetchAt = 0;
+  let lastProgress = Date.now(), stuckResets = 0;
+  let refreshing = null, extraBusy = false, wakeLockObj = null;
+  const extra = { daily: 0, farm: 0, tasks: 0, wheel: 0 };
+  const taskTried = {};
+  const noteAt = {};
+  const stats = { adViews: 0, blocked: 0, moves: 0, bombs: 0, points: 0, best: 0, joins: 0, claims: 0, refreshes: 0, errors: 0, startedAt: 0 };
+
+  function now() { return Date.now(); }
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function uuid() { return (crypto.randomUUID && crypto.randomUUID()) || (now() + "-" + Math.random()); }
+
+  function log() {
+    var m = Array.prototype.slice.call(arguments).map(String).join(" ");
+    if (cfg.log) console.log(TAG, m);
+    uiLog(m);
+  }
+  function warn() {
+    var m = Array.prototype.slice.call(arguments).map(String).join(" ");
+    console.warn(TAG, m);
+    lastError = m; stats.errors++;
+    uiLog("! " + m, true);
+  }
+  function note(msg) { // не спамить одинаковыми сообщениями
+    if (noteAt[msg] && now() - noteAt[msg] < 20000) return;
+    noteAt[msg] = now(); log(msg);
+  }
+
+  // ---------- токен / сессия ----------
+  function readStoredSession() {
+    var stores = [];
+    try { stores.push(localStorage); } catch (e) {}
+    try { stores.push(sessionStorage); } catch (e) {}
+    for (var si = 0; si < stores.length; si++) {
+      try {
+        var raw = stores[si].getItem("faro:session");
+        if (!raw) continue;
+        var obj = JSON.parse(raw);
+        if (obj && typeof obj.token === "string" && obj.token.length >= 32) return obj.token;
+      } catch (e) {}
+    }
+    return null;
+  }
+  function isDead(t) { return deadToken && t && (t === deadToken || ("Bearer " + t) === deadToken || t === ("Bearer " + deadToken)); }
+  function ensureToken() {
+    if (token && !isDead(token)) return token;
+    token = null;
+    var t = readStoredSession();
+    if (t && !isDead(t)) { token = t; log("токен из storage"); }
+    return token;
+  }
+  function authHeaders() {
+    var t = ensureToken();
+    if (!t) return null;
+    return {
+      Authorization: t.indexOf("Bearer ") === 0 ? t : "Bearer " + t,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Faro-Precision": "4",
+    };
+  }
+
+  var _fetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    try {
+      var h = (init && init.headers) || (input && input.headers);
+      if (h) {
+        var auth = (typeof h.get === "function" && (h.get("Authorization") || h.get("authorization"))) || h.Authorization || h.authorization;
+        if (auth && String(auth).indexOf("Bearer ") === 0 && !isDead(String(auth))) token = String(auth);
+      }
+    } catch (e) {}
+    var res = await _fetch(input, init);
+    if (/\/(?:api\/)?v1\/harvest(\?|$|\/?$)/.test(url) && !/\/moves|\/invoice|\/shop|\/ad-|\/orders|\/discovery/.test(url)) {
+      try {
+        var data = await res.clone().json();
+        if (data && (data.entry || data.round)) {
+          lastHarvest = data;
+          if (data.tickets) lastTickets = data.tickets;
+          if (cfg.enabled && !busy) schedule(400);
+        }
+      } catch (e) {}
+    }
+    return res;
+  };
+
+  async function refreshSession() {
+    if (refreshing) return refreshing;
+    refreshing = (async function () {
+      var tg = window.Telegram && window.Telegram.WebApp;
+      var init = tg && tg.initData;
+      if (init) {
+        try {
+          var r = await _fetch("/api/auth/telegram", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ initData: init }),
+          });
+          if (r.ok) {
+            var d = await r.json();
+            if (d && d.token) {
+              token = "Bearer " + d.token; deadToken = null;
+              try { localStorage.setItem("faro:session", JSON.stringify({ token: d.token, mode: d.mode || "TELEGRAM" })); } catch (e) {}
+              stats.refreshes++; log("сессия обновлена"); notify("Сессия обновлена", "ok");
+              return true;
+            }
+          } else { warn("auth/telegram " + r.status); }
+        } catch (e) { warn("auth: " + e); }
+      }
+      // запасной путь: пусть приложение само перелогинится
+      try { window.dispatchEvent(new Event("faro:unauthorized")); } catch (e) {}
+      for (var i = 0; i < 8; i++) {
+        await sleep(1000);
+        var t = readStoredSession();
+        if (t && !isDead(t)) { token = t; stats.refreshes++; log("сессия обновлена приложением"); return true; }
+      }
+      warn("не удалось обновить сессию");
+      return false;
+    })().finally(function () { refreshing = null; });
+    return refreshing;
+  }
+
+  // универсальный вызов API (с авто-обновлением сессии при 401)
+  async function call(method, path, body, isRetry) {
+    var h = authHeaders();
+    if (!h) {
+      if (cfg.autoSession && !isRetry && (await refreshSession())) return call(method, path, body, true);
+      return { ok: false, status: 0, text: "no token" };
+    }
+    try {
+      var res = await _fetch("/api" + path, {
+        method: method, headers: h, cache: "no-store",
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      if (res.status === 401) {
+        deadToken = h.Authorization; token = null;
+        if (cfg.autoSession && !isRetry && (await refreshSession())) return call(method, path, body, true);
+        return { ok: false, status: 401, text: "401" };
+      }
+      var text = await res.text();
+      var data = null; try { data = JSON.parse(text); } catch (e) {}
+      return { ok: res.ok, status: res.status, data: data, text: text };
+    } catch (e) {
+      return { ok: false, status: 0, text: String(e) };
+    }
+  }
+
+  // ---------- логика поля ----------
+  function neighbors(i, diagonal) {
+    var r = Math.floor(i / 6), c = i % 6, out = [];
+    for (var dr = -1; dr <= 1; dr++) {
+      for (var dc = -1; dc <= 1; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        if (!diagonal && Math.abs(dr) + Math.abs(dc) !== 1) continue;
+        var nr = r + dr, nc = c + dc;
+        if (nr < 0 || nr > 5 || nc < 0 || nc > 5) continue;
+        out.push(nr * 6 + nc);
+      }
+    }
+    return out;
+  }
+
+  function findPaths(board, minChain, diagonal) {
+    var results = [], seenKey = {};
+    function keyOf(p) { return p.slice().sort(function (a, b) { return a - b; }).join(","); }
+    function dfs(path, type, used) {
+      if (path.length >= minChain) {
+        var k = keyOf(path);
+        if (!seenKey[k]) { seenKey[k] = 1; results.push({ tiles: path.slice(), type: type, len: path.length, hasCoin: type === 3 }); }
+      }
+      if (path.length >= 12) return;
+      var nbs = neighbors(path[path.length - 1], diagonal);
+      for (var i = 0; i < nbs.length; i++) {
+        var ni = nbs[i];
+        if (used[ni] || board[ni] !== type || board[ni] === 5) continue;
+        used[ni] = 1; path.push(ni);
+        dfs(path, type, used);
+        path.pop(); used[ni] = 0;
+      }
+    }
+    for (var s = 0; s < 36; s++) {
+      var t = board[s];
+      if (t == null || t < 0 || t === 5) continue;
+      var used = new Uint8Array(36); used[s] = 1;
+      dfs([s], t, used);
+    }
+    results.sort(function (a, b) { return b.len - a.len; });
+    var filtered = [], covered = {};
+    for (var ri = 0; ri < results.length; ri++) {
+      var p = results[ri];
+      var all = p.tiles.every(function (x) { return covered[p.type + ":" + x]; });
+      if (all && p.len < 8) continue;
+      filtered.push(p);
+      for (var ti = 0; ti < p.tiles.length; ti++) covered[p.type + ":" + p.tiles[ti]] = 1;
+      if (filtered.length >= 40) break;
+    }
+    return filtered;
+  }
+
+  function rank(paths) {
+    return paths.slice().sort(function (a, b) {
+      if (cfg.preferCoins && a.hasCoin !== b.hasCoin) return a.hasCoin ? -1 : 1;
+      if (cfg.preferLong && a.len !== b.len) return b.len - a.len;
+      return 0;
+    });
+  }
+
+  // ---------- Harvest API ----------
+  async function getState() {
+    var r = await call("GET", "/v1/harvest");
+    if (!r.ok || !r.data) { warn("GET harvest " + r.status); return null; }
+    lastHarvest = r.data;
+    if (r.data.tickets) lastTickets = r.data.tickets;
+    return r.data;
+  }
+
+  var lastMoveStatus = 0, lastMoveText = "";
+  async function submitMove(roundId, sequence, kind, tiles) {
+    var r = await call("POST", "/v1/harvest/" + roundId + "/moves", { requestId: uuid(), sequence: sequence, kind: kind, tiles: tiles });
+    lastMoveStatus = r.status; lastMoveText = String(r.text || "");
+    if (!r.ok) {
+      waitHit = lastMoveText.indexOf("WAIT_FOR_THE_TILES") >= 0;
+      if (!waitHit) warn("move " + r.status + " " + lastMoveText.slice(0, 140));
+      return null;
+    }
+    return r.data;
+  }
+
+  // ждём анимацию фишек (fallMilliseconds) и повторяем при "WAIT_FOR_THE_TILES"
+  async function sendMove(roundId, sequence, kind, tiles) {
+    for (var attempt = 0; attempt < 5; attempt++) {
+      var need = lastMoveAt + fallMs + margin - now();
+      if (need > 0) await sleep(need);
+      waitHit = false;
+      var r = await submitMove(roundId, sequence, kind, tiles);
+      if (r) {
+        lastMoveAt = now() + (kind === "BOMB" ? 250 : 0);
+        if (margin > 30 && Math.random() < 0.1) margin -= 5;
+        return r;
+      }
+      if (!waitHit) return null;
+      margin = Math.min(margin + 40, 400);
+      lastMoveAt = now() - fallMs;
+    }
+    return null;
+  }
+
+  // ---------- умные билеты ----------
+  function msToReset() {
+    var d = new Date();
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - d.getTime();
+  }
+  function ticketNow(t) {
+    if (!t) return null;
+    var free = Number(t.free) || 0, ad = Number(t.ad) || 0, perm = Number(t.purchased) || 0;
+    return { free: free, ad: ad, perm: perm, exp: free + ad, total: free + ad + perm, limit: Number(t.dailyLimit) || 0 };
+  }
+  // null = можно играть; иначе { wait, why }
+  function ticketGate(t) {
+    if (!cfg.smartTickets || !t) return null;
+    if (t.total <= 0) return { wait: Math.min(msToReset() + 5000, 300000), why: "билетов нет — жду пополнения (" + fmtDur(msToReset()) + ")" };
+    if (cfg.keepPermanent && t.exp <= 0) return { wait: 300000, why: "остались только постоянные (" + t.perm + ") — берегу" };
+    if (t.total <= cfg.reserveTickets) return { wait: 300000, why: "оставляю запас " + cfg.reserveTickets + " 🎟" };
+    return null;
+  }
+
+  async function joinRound(state) {
+    var helpers = [];
+    if (cfg.useDouble && Number(state.doublePointsAvailable) > 0) helpers.push("DOUBLE_POINTS");
+    var r = await call("POST", "/v1/harvest/" + state.round.id + "/join", helpers.length ? { helpers: helpers } : {});
+    if (r.ok && r.data && r.data.entry) {
+      lastHarvest = Object.assign({}, state, { entry: r.data.entry });
+      stats.joins++; lastProgress = now(); failStreak = 0; waitReason = ""; gateActive = false;
+      if (lastTickets) { var lt = Object.assign({}, lastTickets); if (Number(lt.free) > 0) lt.free = Number(lt.free) - 1; else if (Number(lt.ad) > 0) lt.ad = Number(lt.ad) - 1; else if (Number(lt.purchased) > 0) lt.purchased = Number(lt.purchased) - 1; lastTickets = lt; }
+      log("вошёл в раунд" + (helpers.length ? " (x2 очки)" : ""));
+      return true;
+    }
+    var t = String(r.text || "").toUpperCase();
+    if (/TICKET|INSUFFICIENT|NOT_ENOUGH|COINS/.test(t)) {
+      joinBlockedUntil = now() + 300000; refetchAfterBlock = true;
+      waitReason = "нет билетов/монет — проверю через 5 мин";
+      warn("нет билетов/монет для входа — пауза 5 мин");
+      notify("Нет билетов — жду", "warn");
+    } else {
+      joinBlockedUntil = now() + 4000;
+      note("join " + r.status + " " + t.slice(0, 80));
+    }
+    lastHarvest = null;
+    return false;
+  }
+
+  function schedule(ms) {
+    if (timer) clearTimeout(timer);
+    if (stopFlag || !cfg.enabled) return;
+    timer = setTimeout(function () { playOnce().catch(function (e) { warn(e); }); }, ms);
+  }
+
+  var BLOCKED = ["CLOSED", "ENDED", "FINISHED", "FINAL", "BREAK", "WAITING", "FULL", "CANCELLED", "PAUSED", "PREPARING"];
+
+  async function playOnce() {
+    if (busy || stopFlag || !cfg.enabled) return;
+    busy = true; updateUI();
+    var outcome = "idle";
+    try {
+      if (refetchAfterBlock && now() >= joinBlockedUntil) { refetchAfterBlock = false; lastHarvest = null; }
+      if (gateRefetchAt && now() >= gateRefetchAt) { gateRefetchAt = 0; lastHarvest = null; }
+      var state = lastHarvest;
+      if (!state || !state.round) state = await getState();
+      if (!state || !state.round) { outcome = "error"; return; }
+
+      var round = state.round, entry = state.entry;
+      var st = String(round.status || "").toUpperCase();
+      if (round.config && round.config.fallMilliseconds) fallMs = round.config.fallMilliseconds;
+      if (BLOCKED.indexOf(st) >= 0) {
+        note("раунд: " + st + " — жду новый");
+        lastHarvest = null; outcome = "idle"; return;
+      }
+
+      if (!entry) {
+        if (!cfg.autoJoin) { note("не в раунде (авто-раунды выкл)"); outcome = "idle"; return; }
+        if (now() < joinBlockedUntil) { outcome = "idle"; return; }
+        var gate = ticketGate(ticketNow(state.tickets || lastTickets));
+        if (gate) {
+          gateActive = true; waitReason = gate.why;
+          if (!gateRefetchAt) gateRefetchAt = now() + Math.min(60000, gate.wait);
+          note("🎟 " + gate.why); outcome = "idle"; return;
+        }
+        gateActive = false; waitReason = "";
+        outcome = (await joinRound(state)) ? "moved" : "idle";
+        return;
+      }
+
+      var board = entry.board;
+      if (!Array.isArray(board) || board.length < 36) { warn("плохой board len=" + (board && board.length)); lastHarvest = null; outcome = "error"; return; }
+
+      var conf = round.config || {};
+      if (conf.minimumChain) cfg.minChain = conf.minimumChain;
+      if (typeof conf.diagonal === "boolean") cfg.diagonal = conf.diagonal;
+
+      // бомба
+      if (cfg.useBombs) {
+        var bi = board.indexOf(5);
+        if (bi >= 0) {
+          await sleep(rand(cfg.thinkMin, cfg.thinkMax));
+          var br = await sendMove(round.id, entry.sequence, "BOMB", [bi]);
+          if (br) { onMoveOk(state, br, true); outcome = "moved"; return; }
+          lastHarvest = null;
+        }
+      }
+
+      var paths = rank(findPaths(board, cfg.minChain, cfg.diagonal));
+      if (!paths.length) {
+        paths = rank(findPaths(board, cfg.minChain, !cfg.diagonal));
+        if (paths.length) { cfg.diagonal = !cfg.diagonal; log("diagonal=" + cfg.diagonal); }
+      }
+      if (!paths.length) { note("ходов нет"); lastHarvest = null; outcome = "idle"; return; }
+
+      var result = null;
+      for (var pi = 0; pi < paths.length && pi < 5; pi++) {
+        var best = paths[pi];
+        await sleep(rand(cfg.thinkMin, cfg.thinkMax));
+        if (pi > 0) {
+          var fresh = await getState();
+          if (!fresh || !fresh.entry) break;
+          state = fresh; entry = fresh.entry; round = fresh.round; board = entry.board;
+          var ok = best.tiles.every(function (ti, idx) {
+            if (board[ti] !== best.type) return false;
+            return idx === 0 || neighbors(best.tiles[idx - 1], cfg.diagonal).indexOf(ti) >= 0;
+          });
+          if (!ok) continue;
+        }
+        result = await sendMove(round.id, entry.sequence, "COLLECT", best.tiles.slice());
+        if (result) break;
+        lastHarvest = null;
+        if (/ROUND|ENDED|CLOSED|FINISH|EXPIRED/i.test(lastMoveText)) break;
+      }
+
+      if (result) { onMoveOk(state, result, false); outcome = "moved"; }
+      else {
+        failStreak++;
+        outcome = failStreak >= 3 ? "idle" : "error";
+        if (failStreak === 3) note("ходы не проходят — проверяю раунд");
+      }
+    } finally {
+      busy = false; updateUI();
+      if (cfg.enabled && !stopFlag) {
+        if (outcome === "moved") { errStreak = 0; schedule(rand(cfg.delayMin, cfg.delayMax)); }
+        else if (outcome === "idle") { schedule(3000); }
+        else { errStreak++; schedule(Math.min(30000, 1000 * Math.pow(2, Math.min(errStreak, 5)))); }
+      }
+    }
+  }
+
+  function onMoveOk(state, res, isBomb) {
+    if (res.entry) lastHarvest = Object.assign({}, state, { entry: res.entry });
+    else lastHarvest = null;
+    var pts = Number(res.result && res.result.points) || 0;
+    stats.moves++; stats.points += pts; if (pts > stats.best) stats.best = pts;
+    if (isBomb) stats.bombs++;
+    failStreak = 0; errStreak = 0; lastProgress = now(); lastError = "";
+    log((isBomb ? "BOMB +" : "+") + pts + "  (ходов " + stats.moves + ")");
+    if (cfg.maxMoves > 0 && stats.moves >= cfg.maxMoves) { log("лимит ходов — стоп"); api.stop(); }
+  }
+
+  // ---------- доп. автоматизации ----------
+  async function doDaily() {
+    var r = await call("GET", "/v1/daily");
+    if (!r.ok || !r.data) { extra.daily = now() + 60000; return; }
+    var d = r.data;
+    if (d.claimedToday || (d.policy && d.policy.config && d.policy.config.enabled === false)) { extra.daily = now() + 10 * 60000; return; }
+    var c = await call("POST", "/v1/daily/claim", {});
+    if (c.ok) { stats.claims++; log("daily: награда забрана"); notify("Daily забран", "ok"); extra.daily = now() + 10 * 60000; }
+    else { note("daily " + c.status); extra.daily = now() + 5 * 60000; }
+  }
+
+  async function doFarm() {
+    var r = await call("GET", "/v1/farming");
+    if (!r.ok || !r.data) { extra.farm = now() + 30000; return; }
+    var f = r.data, res = f.resources || {};
+    var energy = Number(res.energy) || 0;
+    var serverNow = res.serverTime ? Date.parse(res.serverTime) : now();
+    var nextIn = Infinity;
+    var stations = f.stations || [];
+    for (var i = 0; i < stations.length; i++) {
+      var st = stations[i];
+      if (!st.ownedLevel || st.enabled === false) continue;
+      if (st.autoFarm && st.autoFarm.active && Date.parse(st.autoFarm.expiresAt) > serverNow) continue;
+      var s = st.activeSession;
+      if (s) {
+        var left = Date.parse(s.endsAt) - serverNow;
+        if (left > 0) { nextIn = Math.min(nextIn, left); continue; }
+        var c = await call("POST", "/v1/farming/sessions/" + s.id + "/claim", {});
+        if (c.ok) { stats.claims++; log("фарм: забрал " + (s.rewardTokens != null ? s.rewardTokens : "") + " · " + (st.name || st.id)); notify("Фарм: награда забрана", "ok"); }
+        else { note("фарм claim " + c.status); continue; }
+      }
+      var lv = (st.levels || []).filter(function (l) { return l.level === st.ownedLevel; })[0];
+      if (!lv || energy < lv.startEnergy) continue;
+      var g = await call("POST", "/v1/farming/stations/" + st.id + "/start", {});
+      if (g.ok) {
+        energy -= lv.startEnergy;
+        var dur = g.data && g.data.result && g.data.result.durationSeconds;
+        nextIn = Math.min(nextIn, (dur || 120) * 1000);
+        log("фарм: старт · " + (st.name || st.id));
+      } else note("фарм start " + g.status);
+    }
+    var wait = nextIn === Infinity ? 300000 : nextIn + 3000;
+    extra.farm = now() + Math.max(15000, Math.min(wait, 600000));
+  }
+
+  async function doTasks() {
+    var r = await call("GET", "/v1/tasks");
+    extra.tasks = now() + 10 * 60000;
+    if (!r.ok || !r.data) return;
+    var items = r.data.items || [], n = 0;
+    for (var i = 0; i < items.length && n < 15; i++) {
+      var it = items[i];
+      var pr = it.progress || {};
+      var kind = pr.kind || it.kind;
+      if (!it.id || it.enabled === false || pr.status === "CLAIMED") continue;
+      if (kind === "WATCH_AD") continue; // просмотр рекламы не подменяем
+      if (taskTried[it.id] && now() - taskTried[it.id] < 30 * 60000) continue;
+      if (it.ready === false) continue;
+      taskTried[it.id] = now(); n++;
+      var c = await call("POST", "/v1/tasks/" + it.id + "/claim", {});
+      if (c.ok) { stats.claims++; log("задание: награда забрана"); }
+      await sleep(300);
+    }
+  }
+
+  async function doWheel() {
+    var r = await call("GET", "/v1/lucky-wheel");
+    extra.wheel = now() + 10 * 60000;
+    if (!r.ok || !r.data) return;
+    var eds = r.data.editions || [];
+    for (var i = 0; i < eds.length; i++) {
+      var ed = eds[i];
+      if (!ed.enabled || !ed.spins || !(ed.spins.free > 0)) continue; // только бесплатные спины
+      var sp = await call("POST", "/v1/lucky-wheel/" + ed.id + "/spin", { requestId: uuid(), revision: ed.revision });
+      if (sp.ok) {
+        var lbl = sp.data && sp.data.spin && sp.data.spin.reward && sp.data.spin.reward.label;
+        stats.claims++; log("колесо: " + (lbl || "приз")); notify("Колесо: " + (lbl || "приз"), "ok");
+        extra.wheel = now() + 3000; // ревизия изменилась — перечитаем
+      } else note("колесо " + sp.status);
+      break;
+    }
+  }
+
+  async function runExtras() {
+    if (extraBusy || !cfg.enabled) return;
+    extraBusy = true;
+    try {
+      var t = now();
+      if (cfg.autoDaily && t >= extra.daily) await doDaily();
+      if (cfg.autoFarm && t >= extra.farm) await doFarm();
+      if (cfg.autoTasks && t >= extra.tasks) await doTasks();
+      if (cfg.autoWheel && t >= extra.wheel) await doWheel();
+    } catch (e) { warn("extras: " + e); }
+    finally { extraBusy = false; }
+  }
+
+  // ---------- watchdog / wake lock ----------
+  var tick = null;
+  function onTick() {
+    if (!cfg.enabled) return;
+    if (cfg.maxMinutes > 0 && stats.startedAt && now() - stats.startedAt >= cfg.maxMinutes * 60000) {
+      log("лимит времени — стоп"); api.stop(); return;
+    }
+    // зависание: давно не было прогресса, а бот не занят
+    if (!busy && now() - lastProgress > 90000 && cfg.autoJoin) {
+      stuckResets++; lastProgress = now(); lastHarvest = null;
+      note("watchdog: сбрасываю состояние (" + stuckResets + ")");
+      schedule(100);
+      if (cfg.reloadOnStuck && stuckResets >= 5) { try { location.reload(); } catch (e) {} }
+    }
+    if (busy && now() - lastProgress > 120000) { busy = false; lastHarvest = null; schedule(100); }
+    runExtras();
+    updateUI();
+  }
+
+  async function lockScreen() {
+    if (!cfg.wakeLock || wakeLockObj || !navigator.wakeLock) return;
+    try { wakeLockObj = await navigator.wakeLock.request("screen"); wakeLockObj.addEventListener("release", function () { wakeLockObj = null; }); } catch (e) {}
+  }
+  function unlockScreen() { try { if (wakeLockObj) wakeLockObj.release(); } catch (e) {} wakeLockObj = null; }
+  document.addEventListener("visibilitychange", function () { if (cfg.enabled && document.visibilityState === "visible") lockScreen(); });
+
+  // ---------- реклама: нажимаем кнопку «Watch ad» в задании ----------
+  // Ничего не отправляем на сервер сами: показ и засчитывание делает приложение.
+  var adsInfo = "открой задание с рекламой";
+  var adsClickedAt = 0, adsLastClick = 0, adsProgAtClick = 0, adsNoProgress = 0;
+  function adsRoot() { return document.querySelector(".watch-ad-task"); }
+  function adsProgress() {
+    var root = adsRoot(); if (!root) return null;
+    var strong = root.querySelector(".task-requirement strong") || root;
+    var m = /(\d+)\s*\/\s*(\d+)/.exec(strong.textContent || "");
+    return m ? { done: +m[1], total: +m[2] } : null;
+  }
+  function adsTick() {
+    if (!cfg.autoAds) return;
+    var root = adsRoot();
+    var btn = root && root.querySelector("button.primary, button.button");
+    var p = adsProgress();
+    if (!root || !btn || !p) { adsInfo = "открой задание с рекламой"; return; }
+    if (p.done >= p.total) { adsInfo = "готово " + p.done + "/" + p.total; cfg.autoAds = false; saveCfg(); log("реклама: " + adsInfo); notify("Реклама: " + adsInfo, "ok"); return; }
+    if (document.visibilityState !== "visible") { adsInfo = "жду экран · " + p.done + "/" + p.total; return; }
+    if (!wakeLockObj && cfg.wakeLock) lockScreen();
+    if (adsClickedAt) {
+      if (p.done > adsProgAtClick) { adsNoProgress = 0; adsClickedAt = 0; }
+      else if (now() - adsClickedAt > 90000) {
+        adsNoProgress++; adsClickedAt = 0;
+        if (adsNoProgress >= 3) { adsInfo = "не засчитывается — стоп"; cfg.autoAds = false; saveCfg(); warn("реклама не засчитывается — выключил"); return; }
+      } else { adsInfo = "идёт реклама… " + p.done + "/" + p.total; return; }
+    }
+    if (btn.disabled || btn.getAttribute("aria-busy") === "true") { adsInfo = "кулдаун · " + p.done + "/" + p.total; return; }
+    if (now() - adsLastClick < 4000) return;
+    adsLastClick = now(); adsClickedAt = now(); adsProgAtClick = p.done;
+    adsInfo = "запускаю · " + p.done + "/" + p.total;
+    btn.click();
+  }
+  setInterval(adsTick, 1000);
+
+  // ---------- реклама за билеты (Harvest) ----------
+  // Бот только нажимает кнопку «Watch ad». Показ рекламы (Adsgram) и засчитывание делает
+  // само приложение: бот ничего не отправляет на сервер, не пропускает и не закрывает рекламу.
+  var tAdInfo = "открой Harvest", tAdClickAt = 0, tAdSawBusy = false, tAdFails = 0, tAdLastClick = 0;
+  function tAdButton() { return document.querySelector("button.harvest-ticket-ad-cta"); }
+  function tAdStatus() { return document.querySelector(".harvest-ad-status"); }
+  function tAdOff(msg, type) { cfg.autoTicketAds = false; saveCfg(); tAdInfo = msg; log("реклама за билеты: " + msg); notify("Реклама за билеты: " + msg, type || "warn"); }
+  function tAdTick() {
+    if (!cfg.autoTicketAds) return;
+    var btn = tAdButton(), st = tAdStatus();
+    if (!btn && st) {
+      if (tAdClickAt && tAdSawBusy) { stats.adViews++; tAdClickAt = 0; }
+      tAdOff((st.textContent || "лимит рекламы").trim()); return;
+    }
+    if (!btn) { tAdInfo = "открой Harvest (там кнопка рекламы)"; return; }
+    if (document.visibilityState !== "visible") { tAdInfo = "жду экран"; return; }
+    if (!wakeLockObj && cfg.wakeLock) lockScreen();
+    var tk = ticketNow(lastTickets);
+    if (cfg.adStopAt > 0 && tk && tk.total >= cfg.adStopAt) { tAdInfo = "билетов " + tk.total + " ≥ " + cfg.adStopAt + " — пауза"; return; }
+    var busy = btn.disabled || btn.getAttribute("aria-busy") === "true" || /loading/.test(btn.className || "");
+    if (tAdClickAt) {
+      if (busy) {
+        tAdSawBusy = true;
+        if (now() - tAdClickAt > 120000) { tAdFails++; tAdClickAt = 0; tAdSawBusy = false; }
+        else { tAdInfo = "идёт реклама / кулдаун"; return; }
+      } else if (tAdSawBusy) {
+        tAdClickAt = 0; tAdSawBusy = false; tAdFails = 0; stats.adViews++;
+        log("реклама за билеты: просмотр засчитан (" + stats.adViews + ")");
+      } else if (now() - tAdClickAt > 10000) { tAdFails++; tAdClickAt = 0; }
+      else return;
+      if (tAdFails >= 3) { tAdOff("реклама не запускается — выключил"); return; }
+    }
+    if (busy) { tAdInfo = "кулдаун"; return; }
+    if (now() - tAdLastClick < 4000) return;
+    tAdLastClick = now(); tAdClickAt = now(); tAdSawBusy = false;
+    tAdInfo = "запускаю рекламу…";
+    btn.click();
+  }
+  setInterval(tAdTick, 1000);
+
+  // ---------- блок ссылок ----------
+  // Запрещает уход в браузер/Telegram по ссылкам. Работают: переходы внутри приложения и Adsgram.
+  var ALLOWED_HOSTS = [/(^|\.)adsgram\.ai$/i];
+  var guardToastAt = 0;
+  function urlBlocked(u) {
+    try {
+      if (!u || u === "about:blank") return false;
+      var x = new URL(String(u), location.href);
+      if (x.protocol === "javascript:") return false;
+      if (x.origin === location.origin) return false;
+      for (var i = 0; i < ALLOWED_HOSTS.length; i++) if (ALLOWED_HOSTS[i].test(x.hostname)) return false;
+      return true;
+    } catch (e) { return true; }
+  }
+  function guardHit(u) {
+    stats.blocked++;
+    log("🔒 ссылка заблокирована: " + String(u).slice(0, 80));
+    if (now() - guardToastAt > 2000) { guardToastAt = now(); notify("🔒 Ссылка заблокирована", "warn"); }
+  }
+  document.addEventListener("click", function (ev) {
+    if (!cfg.linkGuard) return;
+    var el = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    if (el && urlBlocked(el.href)) { ev.preventDefault(); ev.stopPropagation(); if (ev.stopImmediatePropagation) ev.stopImmediatePropagation(); guardHit(el.href); }
+  }, true);
+  (function () {
+    var _open = window.open;
+    window.open = function (u) {
+      if (cfg.linkGuard && urlBlocked(u)) { guardHit(u); return null; }
+      return _open.apply(window, arguments);
+    };
+  })();
+  function hookTelegramLinks() {
+    try {
+      var tg = window.Telegram && window.Telegram.WebApp;
+      if (!tg || tg.__faroGuard) return;
+      ["openLink", "openTelegramLink"].forEach(function (k) {
+        var f = tg[k];
+        if (typeof f !== "function") return;
+        tg[k] = function (u) {
+          if (cfg.linkGuard && urlBlocked(u)) { guardHit(u); return; }
+          return f.apply(tg, arguments);
+        };
+      });
+      tg.__faroGuard = true;
+    } catch (e) {}
+  }
+  hookTelegramLinks();
+  setInterval(hookTelegramLinks, 2000);
+
+  // ---------- GUI (в стиле Rayfield / Tokyo / Orion) ----------
+  var ui = { collapsed: false, x: null, y: null, tab: "home", accent: "#7c5cff", scale: 1 };
+  try { Object.assign(ui, JSON.parse(localStorage.getItem("faroBot:ui") || "{}")); } catch (e) {}
+  function saveUi() { try { localStorage.setItem("faroBot:ui", JSON.stringify(ui)); } catch (e) {} }
+
+  var ACCENTS = ["#7c5cff", "#22c55e", "#3b82f6", "#ec4899", "#f59e0b", "#06b6d4"];
+  var TABS = [["home", "🏠", "Главная"], ["game", "🌾", "Игра"], ["tickets", "🎟", "Билеты"], ["top", "🏆", "Топы"], ["auto", "⚡", "Авто"], ["log", "📜", "Лог"], ["set", "⚙", "Опции"]];
+  var panel, winEl, bubbleEl, logListEl, splashDone = false;
+  var binders = [], tabBtns = {}, tabPages = {}, logBuf = [];
+
+  var CSS = [
+    "#faro-bot-panel{position:fixed;z-index:2147483646;font:13px/1.35 -apple-system,system-ui,'Segoe UI',Roboto,sans-serif;color:#e8e8f2;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}",
+    "#faro-bot-panel *{box-sizing:border-box;margin:0}",
+    ".fb-win{position:relative;width:min(352px,calc(100vw - 16px));height:min(548px,78vh);display:flex;flex-direction:column;background:linear-gradient(180deg,rgba(20,21,34,.97),rgba(11,12,20,.97));border:1px solid rgba(255,255,255,.09);border-radius:18px;box-shadow:0 24px 70px rgba(0,0,0,.7),0 0 40px var(--acs);overflow:hidden;animation:fbIn .28s cubic-bezier(.2,.9,.3,1.2)}",
+    "@keyframes fbIn{from{opacity:0;transform:translateY(14px) scale(.96)}to{opacity:1;transform:none}}",
+    ".fb-title{display:flex;align-items:center;gap:8px;padding:10px 12px;background:linear-gradient(90deg,var(--acs),transparent);border-bottom:1px solid rgba(255,255,255,.07);cursor:grab;touch-action:none}",
+    ".fb-logo{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,var(--ac),var(--ac2));display:flex;align-items:center;justify-content:center;font-size:15px;box-shadow:0 4px 14px var(--acs)}",
+    ".fb-tt{flex:1;display:flex;align-items:baseline;gap:6px}.fb-tt b{font-size:14px;letter-spacing:.3px}",
+    ".fb-ver{font-size:10px;color:#8b8fa8;padding:1px 6px;border-radius:20px;background:rgba(255,255,255,.06)}",
+    ".fb-dot{width:9px;height:9px;border-radius:50%;background:#555a6e;transition:.3s}.fb-dot.on{background:#3df08a;box-shadow:0 0 10px #3df08a;animation:fbPulse 1.6s infinite}",
+    "@keyframes fbPulse{50%{opacity:.45}}",
+    ".fb-x{border:0;background:rgba(255,255,255,.07);color:#cfd2e6;width:28px;height:28px;border-radius:9px;font-size:15px;cursor:pointer}",
+    ".fb-body{flex:1;display:flex;min-height:0}",
+    ".fb-side{width:56px;padding:8px 5px;display:flex;flex-direction:column;gap:4px;border-right:1px solid rgba(255,255,255,.06);background:rgba(0,0,0,.18)}",
+    ".fb-tab{border:0;background:transparent;color:#8b8fa8;border-radius:11px;padding:7px 0 5px;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:9px;cursor:pointer;transition:.2s;position:relative}",
+    ".fb-tab span{font-size:17px;line-height:1}",
+    ".fb-tab.on{background:var(--acs);color:#fff}.fb-tab.on:before{content:'';position:absolute;left:-5px;top:9px;bottom:9px;width:3px;border-radius:3px;background:linear-gradient(var(--ac),var(--ac2))}",
+    ".fb-main{flex:1;min-width:0;overflow-y:auto;padding:10px;-webkit-overflow-scrolling:touch;user-select:none}",
+    ".fb-main::-webkit-scrollbar{width:3px}.fb-main::-webkit-scrollbar-thumb{background:var(--acs);border-radius:3px}",
+    ".fb-page{display:none;animation:fbFade .22s}.fb-page.on{display:block}@keyframes fbFade{from{opacity:0;transform:translateX(8px)}to{opacity:1;transform:none}}",
+    ".fb-sec{font-size:10px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:var(--ac);margin:12px 2px 6px}.fb-sec:first-child{margin-top:2px}",
+    ".fb-card{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.07);border-radius:13px;padding:10px;margin-bottom:8px}",
+    ".fb-row{display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.07);border-radius:12px;padding:9px 11px;margin-bottom:6px;cursor:pointer;transition:.15s}",
+    ".fb-row:active{transform:scale(.985);background:rgba(255,255,255,.075)}.fb-row.col{flex-direction:column;align-items:stretch;gap:8px;cursor:default}",
+    ".fb-rl{min-width:0}.fb-rt{font-size:13px;font-weight:600}.fb-rd{font-size:10.5px;color:#8b8fa8;margin-top:1px}",
+    ".fb-rtop{display:flex;justify-content:space-between}.fb-val{color:var(--ac);font-weight:700}",
+    ".fb-switch{flex:none;width:40px;height:23px;border-radius:23px;background:rgba(255,255,255,.14);position:relative;transition:.25s}",
+    ".fb-switch i{position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#fff;transition:.25s;box-shadow:0 2px 6px rgba(0,0,0,.4)}",
+    ".fb-switch.on{background:linear-gradient(90deg,var(--ac),var(--ac2));box-shadow:0 0 14px var(--acs)}.fb-switch.on i{left:20px}",
+    ".fb-range{-webkit-appearance:none;appearance:none;width:100%;height:6px;border-radius:6px;outline:0;background:linear-gradient(90deg,var(--ac) var(--p,0%),rgba(255,255,255,.12) var(--p,0%))}",
+    ".fb-range::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#fff;border:3px solid var(--ac);box-shadow:0 0 12px var(--acs)}",
+    ".fb-seg{display:flex;gap:4px;padding:3px;border-radius:12px;background:rgba(0,0,0,.3);margin-bottom:6px}",
+    ".fb-seg button{flex:1;border:0;border-radius:9px;padding:8px 2px;background:transparent;color:#9a9eb8;font:600 12px system-ui;cursor:pointer;transition:.2s}",
+    ".fb-seg button.on{background:linear-gradient(135deg,var(--ac),var(--ac2));color:#fff;box-shadow:0 4px 14px var(--acs)}",
+    ".fb-go{width:100%;border:0;border-radius:14px;padding:15px;font:800 15px system-ui;letter-spacing:1.5px;color:#fff;cursor:pointer;background:linear-gradient(135deg,var(--ac),var(--ac2));box-shadow:0 8px 24px var(--acs);transition:.25s;margin-bottom:8px}",
+    ".fb-go.run{background:linear-gradient(135deg,#ff4d6d,#ff8a5b);box-shadow:0 8px 24px rgba(255,77,109,.35)}.fb-go:active{transform:scale(.97)}",
+    ".fb-btn{width:100%;border:1px solid rgba(255,255,255,.1);border-radius:11px;padding:10px;background:rgba(255,255,255,.06);color:#e8e8f2;font:600 12.5px system-ui;cursor:pointer;margin-bottom:6px}.fb-btn:active{background:var(--acs)}",
+    ".fb-chip{display:flex;align-items:center;gap:8px;padding:8px 11px;border-radius:11px;background:rgba(0,0,0,.28);font-size:12px;margin-bottom:8px;color:#b9bdd6}",
+    ".fb-chip.on{color:#8cf5b5;background:rgba(61,240,138,.09)}.fb-chip.wait{color:#ffd37a;background:rgba(255,200,80,.09)}",
+    ".fb-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px}",
+    ".fb-stat{background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.07);border-radius:12px;padding:8px 10px}",
+    ".fb-stat small{display:block;font-size:9.5px;color:#8b8fa8;text-transform:uppercase;letter-spacing:.8px}.fb-stat b{font-size:17px;font-weight:700}",
+    ".fb-bar{height:7px;border-radius:7px;background:rgba(255,255,255,.1);overflow:hidden;margin:6px 0}.fb-bar i{display:block;height:100%;border-radius:7px;background:linear-gradient(90deg,var(--ac),var(--ac2));transition:width .5s}",
+    ".fb-kv{display:flex;justify-content:space-between;font-size:12px;padding:3px 0;color:#b9bdd6}.fb-kv b{color:#fff}",
+    ".fb-big{font-size:30px;font-weight:800;background:linear-gradient(90deg,var(--ac),var(--ac2));-webkit-background-clip:text;background-clip:text;color:transparent}",
+    ".fb-note{font-size:11px;color:#8b8fa8;line-height:1.45;padding:2px 3px 8px}",
+    ".fb-sw{display:flex;gap:8px;flex-wrap:wrap;padding:4px 0 8px}.fb-sw div{width:30px;height:30px;border-radius:10px;border:2px solid transparent;cursor:pointer}.fb-sw div.on{border-color:#fff;box-shadow:0 0 12px currentColor}",
+    ".fb-log{font:10.5px/1.4 ui-monospace,Menlo,monospace}.fb-log div{padding:3px 6px;border-radius:6px;margin-bottom:2px;background:rgba(255,255,255,.035);word-break:break-word}.fb-log div.e{color:#ff9aa8;background:rgba(255,77,109,.08)}.fb-log div.g{color:#8cf5b5}",
+    ".fb-lbrow{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:10px;background:rgba(255,255,255,.04);margin-bottom:4px;border:1px solid transparent}",
+    ".fb-lbrow .p{flex:none;width:30px;text-align:center;font-weight:800;color:#9a9eb8}",
+    ".fb-lbrow .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}",
+    ".fb-lbrow .s{flex:none;text-align:right;font-weight:700;color:#fff;font-size:12px}.fb-lbrow .s small{display:block;font-weight:500;color:#8b8fa8;font-size:9.5px}",
+    ".fb-lbrow.top1 .p{color:#ffd24a}.fb-lbrow.top2 .p{color:#d5dbe8}.fb-lbrow.top3 .p{color:#e0a070}",
+    ".fb-lbrow.top1{background:linear-gradient(90deg,rgba(255,210,74,.14),transparent)}.fb-lbrow.top2{background:linear-gradient(90deg,rgba(213,219,232,.1),transparent)}.fb-lbrow.top3{background:linear-gradient(90deg,rgba(224,160,112,.1),transparent)}",
+    ".fb-lbrow.me{border-color:var(--ac);background:var(--acs)}",
+    ".fb-rw{display:flex;justify-content:space-between;gap:8px;padding:6px 2px;border-bottom:1px solid rgba(255,255,255,.06);font-size:12px}.fb-rw:last-child{border:0}.fb-rw b{color:var(--ac);flex:none}.fb-rw span{text-align:right;color:#dfe2f4}",
+    ".fb-bubble{width:50px;height:50px;border-radius:50%;background:linear-gradient(135deg,var(--ac),var(--ac2));display:none;align-items:center;justify-content:center;font-size:24px;box-shadow:0 10px 28px var(--acs);cursor:pointer;position:relative}",
+    ".fb-bubble.run:after{content:'';position:absolute;inset:-4px;border-radius:50%;border:2px solid #3df08a;animation:fbRing 1.5s infinite}@keyframes fbRing{from{opacity:.9;transform:scale(.9)}to{opacity:0;transform:scale(1.35)}}",
+    ".fb-splash{position:absolute;inset:0;z-index:5;background:#0b0c14;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;transition:opacity .45s}",
+    ".fb-splash .fb-logo{width:60px;height:60px;font-size:30px;border-radius:18px}.fb-splash .fb-bar{width:150px}.fb-splash b{letter-spacing:3px;font-size:13px}",
+    "#faro-bot-toasts{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;flex-direction:column;gap:6px;align-items:center;pointer-events:none}",
+    ".fb-toast{font:600 12.5px system-ui,sans-serif;color:#fff;padding:9px 15px;border-radius:12px;background:rgba(20,21,34,.96);border:1px solid rgba(255,255,255,.12);box-shadow:0 10px 30px rgba(0,0,0,.5);border-left:4px solid #7c5cff;animation:fbT .3s;max-width:90vw}",
+    ".fb-toast.ok{border-left-color:#3df08a}.fb-toast.err{border-left-color:#ff4d6d}.fb-toast.warn{border-left-color:#ffc857}.fb-toast.out{opacity:0;transition:.3s}",
+    "@keyframes fbT{from{opacity:0;transform:translateY(-10px)}to{opacity:1;transform:none}}"
+  ].join("\n");
+
+  function h(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function hexToRgba(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+  }
+  function lighten(hex) {
+    var n = parseInt(hex.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+    function f(v) { return Math.min(255, Math.round(v + (255 - v) * 0.45)); }
+    return "#" + ((1 << 24) + (f(r) << 16) + (f(g) << 8) + f(b)).toString(16).slice(1);
+  }
+  function applyAccent() {
+    if (!panel) return;
+    panel.style.setProperty("--ac", ui.accent);
+    panel.style.setProperty("--ac2", lighten(ui.accent));
+    panel.style.setProperty("--acs", hexToRgba(ui.accent, 0.2));
+  }
+
+  function notify(msg, type) {
+    try {
+      var host = document.getElementById("faro-bot-toasts");
+      if (!host) { host = h("div"); host.id = "faro-bot-toasts"; document.body.appendChild(host); }
+      var t = h("div", "fb-toast " + (type || "info"), msg);
+      host.appendChild(t);
+      while (host.children.length > 3) host.removeChild(host.firstChild);
+      setTimeout(function () { t.classList.add("out"); setTimeout(function () { try { t.remove(); } catch (e) {} }, 320); }, 2600);
+    } catch (e) {}
+  }
+
+  // --- элементы управления ---
+  function mkToggle(obj, key, label, desc, onChange) {
+    var row = h("div", "fb-row"), left = h("div", "fb-rl");
+    left.appendChild(h("div", "fb-rt", label));
+    if (desc) left.appendChild(h("div", "fb-rd", desc));
+    var sw = h("div", "fb-switch"); sw.appendChild(h("i"));
+    row.appendChild(left); row.appendChild(sw);
+    row.addEventListener("click", function () {
+      obj[key] = !obj[key];
+      if (obj === cfg) saveCfg(); else saveUi();
+      if (onChange) onChange(obj[key]);
+      updateUI();
+    });
+    binders.push(function () { sw.classList.toggle("on", !!obj[key]); });
+    return row;
+  }
+  function mkSlider(obj, key, label, min, max, step, fmt, onChange) {
+    var row = h("div", "fb-row col"), top = h("div", "fb-rtop");
+    var v = h("div", "fb-val");
+    top.appendChild(h("div", "fb-rt", label)); top.appendChild(v);
+    var inp = document.createElement("input");
+    inp.type = "range"; inp.min = min; inp.max = max; inp.step = step; inp.className = "fb-range";
+    function paint() {
+      inp.style.setProperty("--p", ((inp.value - min) / (max - min) * 100) + "%");
+      v.textContent = fmt ? fmt(+inp.value) : inp.value;
+    }
+    inp.addEventListener("input", function () {
+      obj[key] = +inp.value;
+      if (obj === cfg) saveCfg(); else saveUi();
+      paint(); if (onChange) onChange(obj[key]);
+    });
+    row.appendChild(top); row.appendChild(inp);
+    binders.push(function () { if (document.activeElement !== inp) inp.value = obj[key]; paint(); });
+    return row;
+  }
+  function mkStat(label, fn) {
+    var c = h("div", "fb-stat"), s = h("small", null, label), b = h("b", null, "0");
+    c.appendChild(s); c.appendChild(b);
+    binders.push(function () { b.textContent = fn(); });
+    return c;
+  }
+  function mkKV(label, fn) {
+    var r = h("div", "fb-kv"), a = h("span", null, label), b = h("b", null, "—");
+    r.appendChild(a); r.appendChild(b);
+    binders.push(function () { b.textContent = fn(); });
+    return r;
+  }
+  function mkBar(fn) {
+    var bar = h("div", "fb-bar"), i = h("i");
+    bar.appendChild(i);
+    binders.push(function () { i.style.width = Math.max(0, Math.min(100, fn())) + "%"; });
+    return bar;
+  }
+  function mkBtn(text, fn) {
+    var b = h("button", "fb-btn", text);
+    b.addEventListener("click", function () { fn(); });
+    return b;
+  }
+
+  // ---------- топы Harvest ----------
+  var LB_TYPES = [["HARVEST_DAILY", "Сутки"], ["HARVEST_WEEKLY", "Неделя"], ["HARVEST_MONTHLY", "Месяц"]];
+  var lb = { type: "HARVEST_DAILY", boards: null, view: null, pages: 1, loading: false, err: "", at: 0 };
+  var lbBodyEl, lbSegBtns = {};
+
+  function fmtNum(x) {
+    var n = Number(x);
+    if (!isFinite(n)) return String(x == null ? "—" : x);
+    return n.toLocaleString("ru-RU");
+  }
+  function rewardText(r) {
+    if (!r) return "—";
+    var a = r.amount != null ? fmtNum(r.amount) : "";
+    switch (r.kind) {
+      case "GIFT": return "🎁 " + ((r.gift && r.gift.name) || "подарок");
+      case "HARVEST_TICKET": case "HARVEST_TICKETS": return "🎟 " + a + " билетов";
+      case "CLASSIC_TICKET": return "🎫 Classic ×" + a;
+      case "ROYAL_TICKET": return "👑 Royal ×" + a;
+      case "COIN": case "COINS": return "🪙 " + a;
+      case "ENERGY": return "⚡ " + a;
+      case "FARO": return "◆ " + a + " FARO";
+      default: return String(r.kind || "?") + (a ? " " + a : "");
+    }
+  }
+  function rewardShort(r) {
+    if (!r) return "";
+    var t = rewardText(r);
+    return t.length > 22 ? t.slice(0, 21) + "…" : t;
+  }
+  function rangeLabel(r) { return r.from === r.to ? "#" + r.from : "#" + r.from + "–" + r.to; }
+
+  async function lbLoad(force) {
+    if (lb.loading) return;
+    if (!force && lb.view && lb.view.type === lb.type && now() - lb.at < 15000) { renderLb(); return; }
+    lb.loading = true; lb.err = ""; renderLb();
+    try {
+      if (!lb.boards || force) {
+        var rb = await call("GET", "/v1/leaderboards/harvest");
+        if (!rb.ok || !rb.data) { lb.err = "не удалось загрузить топы (" + rb.status + ")"; return; }
+        lb.boards = rb.data.items || [];
+      }
+      var board = lb.boards.filter(function (b) { return b.type === lb.type; })[0];
+      if (!board) { lb.err = "такого топа сейчас нет"; lb.view = null; return; }
+      if (!board.week) { lb.err = "топ готовится — загляни позже"; lb.view = null; return; }
+      var all = {}, first = null;
+      for (var p = 1; p <= lb.pages; p++) {
+        var r = await call("GET", "/v1/leaderboards/" + lb.type + "?week=" + encodeURIComponent(board.startsAt) + "&page=" + p);
+        if (!r.ok || !r.data) { lb.err = "ошибка загрузки (" + r.status + ")"; break; }
+        if (p === 1) first = r.data;
+        (r.data.items || []).forEach(function (it) { all[it.position] = it; });
+        if (!r.data.hasMore) break;
+      }
+      if (first) {
+        var items = Object.keys(all).map(function (k) { return all[k]; }).sort(function (a, b) { return a.position - b.position; });
+        lb.view = {
+          type: lb.type, board: board, items: items, me: first.me || null, total: first.total,
+          endsAt: first.endsAt || board.endsAt, startsAt: first.startsAt || board.startsAt,
+          rewards: (first.week && first.week.rewards) || (board.week && board.week.rewards) || [],
+          hasMore: lb.pages * 100 < Math.min(500, Number(first.total) || 0),
+        };
+        lb.at = now();
+      }
+    } catch (e) { lb.err = String(e); }
+    finally { lb.loading = false; renderLb(); }
+  }
+
+  function renderLb() {
+    if (!lbBodyEl) return;
+    Object.keys(lbSegBtns).forEach(function (k) { lbSegBtns[k].classList.toggle("on", k === lb.type); });
+    while (lbBodyEl.firstChild) lbBodyEl.removeChild(lbBodyEl.firstChild);
+    var v = lb.view;
+    if (lb.loading && !v) { lbBodyEl.appendChild(h("div", "fb-note", "Загружаю…")); return; }
+    if (lb.err && !v) { lbBodyEl.appendChild(h("div", "fb-chip wait", "⚠ " + lb.err)); return; }
+    if (!v) return;
+    if (lb.err) lbBodyEl.appendChild(h("div", "fb-chip wait", "⚠ " + lb.err));
+
+    // моё место
+    var card = h("div", "fb-card");
+    var me = v.me;
+    var big = h("div", "fb-big", me && me.position ? "#" + fmtNum(me.position) : "—");
+    card.appendChild(big);
+    var kv = function (a, b) { var r = h("div", "fb-kv"); r.appendChild(h("span", null, a)); r.appendChild(h("b", null, b)); card.appendChild(r); };
+    kv("Мои очки", me && me.score != null ? fmtNum(me.score) : "не в рейтинге");
+    if (me && me.reward) kv("Моя награда", rewardText(me.reward));
+    kv("Участников", v.total != null ? fmtNum(v.total) : "—");
+    if (v.endsAt) { var left = Date.parse(v.endsAt) - now(); kv("До конца", left > 0 ? fmtDur(left) : "завершён"); }
+    // отставание от ближайшего выше
+    if (me && me.position > 1) {
+      var above = v.items.filter(function (i) { return i.position === me.position - 1; })[0];
+      if (above && me.score != null) kv("До места #" + above.position, "+" + fmtNum(Number(above.score) - Number(me.score)));
+    }
+    lbBodyEl.appendChild(card);
+
+    // награды
+    if (v.rewards && v.rewards.length) {
+      lbBodyEl.appendChild(h("div", "fb-sec", "Награды по местам"));
+      var rc = h("div", "fb-card");
+      v.rewards.slice().sort(function (a, b) { return a.from - b.from; }).forEach(function (rw) {
+        var row = h("div", "fb-rw"); row.appendChild(h("b", null, rangeLabel(rw))); row.appendChild(h("span", null, rewardText(rw.reward)));
+        rc.appendChild(row);
+      });
+      lbBodyEl.appendChild(rc);
+    }
+
+    // таблица
+    lbBodyEl.appendChild(h("div", "fb-sec", "Рейтинг"));
+    v.items.forEach(function (it) {
+      var own = me && (it.userId === me.userId || it.position === me.position);
+      var row = h("div", "fb-lbrow" + (it.position <= 3 ? " top" + it.position : "") + (own ? " me" : ""));
+      row.appendChild(h("div", "p", String(it.position)));
+      row.appendChild(h("div", "n", (it.displayName || "—") + (own ? "  (ты)" : "")));
+      var sc = h("div", "s", fmtNum(it.score));
+      if (it.reward) sc.appendChild(h("small", null, rewardShort(it.reward)));
+      row.appendChild(sc);
+      lbBodyEl.appendChild(row);
+    });
+    if (v.hasMore && lb.pages < 5) {
+      lbBodyEl.appendChild(mkBtn("Показать ещё (+100)", function () { lb.pages++; lbLoad(true); }));
+    }
+    lbBodyEl.appendChild(h("div", "fb-note", "Обновлено " + new Date(lb.at).toTimeString().slice(0, 8) + " · автообновление каждые 20 с"));
+  }
+
+  function pageTop() {
+    var p = h("div", "fb-page");
+    lbSegBtns = {};
+    var seg = h("div", "fb-seg");
+    LB_TYPES.forEach(function (t) {
+      var b = h("button", null, t[1]);
+      b.addEventListener("click", function () { lb.type = t[0]; lb.pages = 1; lb.view = null; lbLoad(true); });
+      lbSegBtns[t[0]] = b; seg.appendChild(b);
+    });
+    p.appendChild(seg);
+    p.appendChild(mkBtn("↻ Обновить", function () { lbLoad(true); }));
+    lbBodyEl = h("div");
+    p.appendChild(lbBodyEl);
+    return p;
+  }
+  setInterval(function () { if (ui.tab === "top" && !ui.collapsed && document.visibilityState === "visible" && lb.view) lbLoad(true); }, 20000);
+
+  // --- вкладки ---
+  function ticketLine() {
+    var t = ticketNow(lastTickets);
+    return t ? t : null;
+  }
+  function pageHome() {
+    var p = h("div", "fb-page");
+    var go = h("button", "fb-go", "START");
+    go.addEventListener("click", function () { cfg.enabled ? api.stop() : api.start(); });
+    binders.push(function () { go.textContent = cfg.enabled ? "■  STOP" : "▶  START"; go.classList.toggle("run", !!cfg.enabled); });
+    p.appendChild(go);
+
+    var chip = h("div", "fb-chip", "стоп");
+    binders.push(function () {
+      var waiting = cfg.enabled && waitReason && (gateActive || now() < joinBlockedUntil);
+      chip.className = "fb-chip" + (cfg.enabled ? (waiting ? " wait" : " on") : "");
+      chip.textContent = !cfg.enabled ? "■ Остановлен · токен " + (ensureToken() ? "ok" : "нет")
+        : waiting ? "🎟 " + waitReason
+        : (busy ? "▶ Играю…" : "▶ Работаю") + (errStreak > 1 ? " · ошибки ×" + errStreak : "");
+    });
+    p.appendChild(chip);
+
+    p.appendChild(h("div", "fb-sec", "Статистика"));
+    var g = h("div", "fb-grid");
+    g.appendChild(mkStat("Очки", function () { return stats.points; }));
+    g.appendChild(mkStat("Очки / мин", function () { var e = stats.startedAt ? now() - stats.startedAt : 0; return e > 30000 ? Math.round(stats.points / (e / 60000)) : 0; }));
+    g.appendChild(mkStat("Ходы", function () { return stats.moves; }));
+    g.appendChild(mkStat("Бомбы", function () { return stats.bombs; }));
+    g.appendChild(mkStat("Лучший ход", function () { return "+" + stats.best; }));
+    g.appendChild(mkStat("Время", function () { return stats.startedAt && cfg.enabled ? fmtDur(now() - stats.startedAt) : "—"; }));
+    p.appendChild(g);
+
+    p.appendChild(h("div", "fb-sec", "Билеты"));
+    var card = h("div", "fb-card");
+    card.appendChild(mkKV("Всего", function () { var t = ticketLine(); return t ? t.total : "—"; }));
+    card.appendChild(mkBar(function () { var t = ticketLine(); return t && t.limit ? t.free / t.limit * 100 : 0; }));
+    card.appendChild(mkKV("Сброс (00:00 UTC) через", function () { return fmtDur(msToReset()); }));
+    p.appendChild(card);
+
+    var adc = h("div", "fb-card");
+    adc.appendChild(mkKV("Реклама", function () { return cfg.autoAds ? adsInfo : "выкл"; }));
+    adc.appendChild(mkBar(function () { var a = adsProgress(); return a ? a.done / a.total * 100 : 0; }));
+    p.appendChild(adc);
+    return p;
+  }
+
+  function pageGame() {
+    var p = h("div", "fb-page");
+    p.appendChild(h("div", "fb-sec", "Скорость хода"));
+    var seg = h("div", "fb-seg");
+    Object.keys(SPEEDS).forEach(function (k) {
+      var b = h("button", null, SPEED_LABELS[k]);
+      b.addEventListener("click", function () { api.speed(k); });
+      binders.push(function () { b.classList.toggle("on", cfg.speed === k); });
+      seg.appendChild(b);
+    });
+    p.appendChild(seg);
+    p.appendChild(h("div", "fb-note", "Бот в любом режиме ждёт, пока упадут фишки, поэтому ошибок 409 нет."));
+    p.appendChild(h("div", "fb-sec", "Игра"));
+    p.appendChild(mkToggle(cfg, "useBombs", "Бомбы", "Нажимать бомбу, как только она появилась"));
+    p.appendChild(mkToggle(cfg, "autoJoin", "Авто-раунды", "Сам заходит в новый раунд"));
+    p.appendChild(mkToggle(cfg, "useDouble", "x2 очки", "Использовать при входе, если есть"));
+    p.appendChild(h("div", "fb-sec", "Лимиты"));
+    p.appendChild(mkSlider(cfg, "maxMoves", "Лимит ходов", 0, 2000, 50, function (v) { return v ? v : "∞"; }));
+    p.appendChild(mkSlider(cfg, "maxMinutes", "Лимит времени", 0, 240, 5, function (v) { return v ? v + " мин" : "∞"; }));
+    return p;
+  }
+
+  function pageTickets() {
+    var p = h("div", "fb-page");
+    var card = h("div", "fb-card");
+    var big = h("div", "fb-big", "—");
+    binders.push(function () { var t = ticketLine(); big.textContent = t ? t.total + " 🎟" : "— 🎟"; });
+    card.appendChild(big);
+    card.appendChild(mkKV("Ежедневные", function () { var t = ticketLine(); return t ? t.free + " / " + t.limit : "—"; }));
+    card.appendChild(mkBar(function () { var t = ticketLine(); return t && t.limit ? t.free / t.limit * 100 : 0; }));
+    card.appendChild(mkKV("Из рекламы", function () { var t = ticketLine(); return t ? t.ad : "—"; }));
+    card.appendChild(mkKV("Постоянные", function () { var t = ticketLine(); return t ? t.perm : "—"; }));
+    card.appendChild(mkKV("Сгорит через", function () { return fmtDur(msToReset()); }));
+    p.appendChild(card);
+
+    var chip = h("div", "fb-chip", "—");
+    binders.push(function () {
+      var t = ticketLine();
+      var g = t ? ticketGate(t) : null;
+      chip.className = "fb-chip" + (g ? " wait" : " on");
+      chip.textContent = !t ? "жду данные об билетах" : g ? "🎟 " + g.why : "✅ можно играть";
+    });
+    p.appendChild(chip);
+
+    p.appendChild(h("div", "fb-sec", "Умные билеты"));
+    p.appendChild(mkToggle(cfg, "smartTickets", "Умные билеты", "Сначала тратит те, что сгорают в 00:00 UTC; при нуле ждёт пополнения"));
+    p.appendChild(mkToggle(cfg, "keepPermanent", "Беречь постоянные", "Купленные и призовые билеты не тратятся"));
+    p.appendChild(mkSlider(cfg, "reserveTickets", "Запас билетов", 0, 20, 1, function (v) { return v ? "оставлять " + v : "нет"; }));
+    p.appendChild(h("div", "fb-note", "Ежедневные и рекламные билеты сгорают в 00:00 UTC, поэтому бот играет ими в первую очередь. Постоянные не сгорают, их можно не трогать."));
+    return p;
+  }
+
+  function pageAuto() {
+    var p = h("div", "fb-page");
+    p.appendChild(h("div", "fb-sec", "Награды"));
+    p.appendChild(mkToggle(cfg, "autoDaily", "Daily", "Ежедневная награда"));
+    p.appendChild(mkToggle(cfg, "autoFarm", "Фарм", "Старт станций и клейм награды"));
+    p.appendChild(mkToggle(cfg, "autoTasks", "Задания", "Забирать готовые награды"));
+    p.appendChild(mkToggle(cfg, "autoWheel", "Колесо", "Только бесплатные спины"));
+    p.appendChild(h("div", "fb-sec", "Реклама"));
+    p.appendChild(mkToggle(cfg, "autoAds", "Задание с рекламой", "Открой задание, бот нажимает «Watch ad»"));
+    var adc = h("div", "fb-card");
+    adc.appendChild(mkKV("Статус", function () { return cfg.autoAds ? adsInfo : "выкл"; }));
+    adc.appendChild(mkBar(function () { var a = adsProgress(); return a ? a.done / a.total * 100 : 0; }));
+    p.appendChild(adc);
+    p.appendChild(mkToggle(cfg, "autoTicketAds", "Реклама за билеты", "Открой Harvest — бот нажимает «Watch ad», показ делает приложение"));
+    p.appendChild(mkSlider(cfg, "adStopAt", "Пауза при билетах ≥", 0, 100, 5, function (v) { return v ? v : "∞"; }));
+    var tc = h("div", "fb-card");
+    tc.appendChild(mkKV("Статус", function () { return cfg.autoTicketAds ? tAdInfo : "выкл"; }));
+    tc.appendChild(mkKV("Просмотров за сессию", function () { return stats.adViews; }));
+    p.appendChild(tc);
+    p.appendChild(h("div", "fb-sec", "Безопасность"));
+    p.appendChild(mkToggle(cfg, "linkGuard", "Блок ссылок", "Запрещает переходы в браузер и Telegram; реклама Adsgram работает"));
+    p.appendChild(mkKV("Заблокировано переходов", function () { return stats.blocked; }));
+    p.appendChild(h("div", "fb-sec", "Система"));
+    p.appendChild(mkToggle(cfg, "autoSession", "Автосессия", "Сам обновляет токен при 401"));
+    p.appendChild(mkToggle(cfg, "wakeLock", "Не засыпать", "Держит экран включённым", function (v) { v ? lockScreen() : unlockScreen(); }));
+    p.appendChild(mkBtn("⚡ Запустить награды сейчас", function () { api.extras(); notify("Проверяю награды…", "info"); }));
+    return p;
+  }
+
+  function pageLog() {
+    var p = h("div", "fb-page");
+    p.appendChild(mkBtn("🗑 Очистить лог", function () { logBuf.length = 0; renderLog(); }));
+    logListEl = h("div", "fb-log");
+    p.appendChild(logListEl);
+    return p;
+  }
+
+  function pageSet() {
+    var p = h("div", "fb-page");
+    p.appendChild(h("div", "fb-sec", "Цвет интерфейса"));
+    var sw = h("div", "fb-sw");
+    ACCENTS.forEach(function (c) {
+      var d = h("div"); d.style.background = c; d.style.color = c;
+      d.addEventListener("click", function () { ui.accent = c; saveUi(); applyAccent(); updateUI(); });
+      binders.push(function () { d.classList.toggle("on", ui.accent === c); });
+      sw.appendChild(d);
+    });
+    p.appendChild(sw);
+    p.appendChild(mkSlider(ui, "scale", "Размер окна", 0.8, 1.3, 0.05, function (v) { return Math.round(v * 100) + "%"; }, function () { layout(); }));
+    p.appendChild(h("div", "fb-sec", "Поведение"));
+    p.appendChild(mkToggle(cfg, "autoResume", "Автопродолжение", "Если скрипт вставили заново — продолжить"));
+    p.appendChild(mkToggle(cfg, "reloadOnStuck", "Перезагрузка при зависании", "Нужен автоинжектор скрипта"));
+    p.appendChild(h("div", "fb-sec", "Данные"));
+    p.appendChild(mkBtn("↺ Сбросить статистику", function () { stats.moves = stats.bombs = stats.points = stats.best = stats.joins = stats.claims = 0; stats.startedAt = cfg.enabled ? now() : 0; notify("Статистика сброшена", "ok"); updateUI(); }));
+    p.appendChild(mkBtn("⚠ Сбросить все настройки", function () { try { localStorage.removeItem("faroBot:cfg"); localStorage.removeItem("faroBot:ui"); } catch (e) {} notify("Сброшено — вставь скрипт заново", "warn"); }));
+    p.appendChild(h("div", "fb-note", "FaroBot v" + VERSION + " · интерфейс в стиле Rayfield / Tokyo"));
+    return p;
+  }
+
+  function showTab(id) {
+    ui.tab = id; saveUi();
+    Object.keys(tabPages).forEach(function (k) {
+      tabPages[k].classList.toggle("on", k === id);
+      tabBtns[k].classList.toggle("on", k === id);
+    });
+    if (id === "log") renderLog();
+    if (id === "top") lbLoad(false);
+    updateUI();
+  }
+
+  function renderLog() {
+    if (!logListEl) return;
+    while (logListEl.firstChild) logListEl.removeChild(logListEl.firstChild);
+    logBuf.forEach(function (l) {
+      var d = h("div", l.err ? "e" : (l.ok ? "g" : ""), l.t + "  " + l.msg);
+      logListEl.appendChild(d);
+    });
+  }
+  function uiLog(msg, isErr) {
+    var l = { t: new Date().toTimeString().slice(0, 8), msg: msg, err: !!isErr, ok: /^(daily|фарм|задание|колесо|BOMB|вошёл)/.test(msg) };
+    logBuf.unshift(l);
+    if (logBuf.length > 80) logBuf.pop();
+    if (ui.tab === "log" && logListEl) renderLog();
+  }
+
+  // --- сборка окна ---
+  function buildUI() {
+    var old = document.getElementById("faro-bot-css"); if (old) old.remove();
+    var st = document.createElement("style"); st.id = "faro-bot-css"; st.textContent = CSS;
+    (document.head || document.documentElement).appendChild(st);
+
+    binders = []; tabBtns = {}; tabPages = {};
+    panel = h("div"); panel.id = "faro-bot-panel";
+    winEl = h("div", "fb-win");
+
+    var tb = h("div", "fb-title");
+    tb.appendChild(h("div", "fb-logo", "🌾"));
+    var tt = h("div", "fb-tt"); tt.appendChild(h("b", null, "FaroBot")); tt.appendChild(h("span", "fb-ver", "v" + VERSION));
+    tb.appendChild(tt);
+    var dot = h("div", "fb-dot"); binders.push(function () { dot.classList.toggle("on", !!cfg.enabled); });
+    tb.appendChild(dot);
+    var mn = h("button", "fb-x", "–");
+    mn.addEventListener("click", function (e) { e.stopPropagation(); ui.collapsed = true; saveUi(); layout(); });
+    tb.appendChild(mn);
+    winEl.appendChild(tb);
+
+    var body = h("div", "fb-body"), side = h("div", "fb-side"), main = h("div", "fb-main");
+    var builders = { home: pageHome, game: pageGame, tickets: pageTickets, top: pageTop, auto: pageAuto, log: pageLog, set: pageSet };
+    TABS.forEach(function (t) {
+      var b = h("button", "fb-tab"); b.appendChild(h("span", null, t[1])); b.appendChild(document.createTextNode(t[2]));
+      b.addEventListener("click", function () { showTab(t[0]); });
+      side.appendChild(b); tabBtns[t[0]] = b;
+      var pg = builders[t[0]](); main.appendChild(pg); tabPages[t[0]] = pg;
+    });
+    body.appendChild(side); body.appendChild(main); winEl.appendChild(body);
+
+    if (!splashDone) {
+      var sp = h("div", "fb-splash");
+      sp.appendChild(h("div", "fb-logo", "🌾")); sp.appendChild(h("b", null, "FARO BOT"));
+      var bar = h("div", "fb-bar"), bi = h("i"); bi.style.width = "0%"; bar.appendChild(bi); sp.appendChild(bar);
+      winEl.appendChild(sp);
+      setTimeout(function () { bi.style.width = "100%"; }, 40);
+      setTimeout(function () { sp.style.opacity = "0"; setTimeout(function () { try { sp.remove(); } catch (e) {} }, 450); }, 950);
+      splashDone = true;
+    }
+
+    bubbleEl = h("div", "fb-bubble", "🌾");
+    panel.appendChild(bubbleEl); panel.appendChild(winEl);
+    document.body.appendChild(panel);
+    applyAccent();
+
+    // перетаскивание за заголовок и за иконку
+    var drag = null, moved = false;
+    function down(ev) { var p = ev.touches ? ev.touches[0] : ev; var r = panel.getBoundingClientRect(); drag = { dx: p.clientX - r.left, dy: p.clientY - r.top }; moved = false; }
+    function move(ev) {
+      if (!drag) return;
+      var p = ev.touches ? ev.touches[0] : ev; moved = true;
+      ui.x = Math.max(0, Math.min(window.innerWidth - 56, p.clientX - drag.dx));
+      ui.y = Math.max(0, Math.min(window.innerHeight - 56, p.clientY - drag.dy));
+      layout(); if (ev.cancelable) ev.preventDefault();
+    }
+    function up() { if (drag && moved) saveUi(); drag = null; }
+    tb.addEventListener("touchstart", down, { passive: true }); tb.addEventListener("mousedown", down);
+    bubbleEl.addEventListener("touchstart", down, { passive: true }); bubbleEl.addEventListener("mousedown", down);
+    document.addEventListener("touchmove", move, { passive: false }); document.addEventListener("mousemove", move);
+    document.addEventListener("touchend", up); document.addEventListener("mouseup", up);
+    bubbleEl.addEventListener("click", function () { if (moved) return; ui.collapsed = false; saveUi(); layout(); });
+
+    showTab(tabPages[ui.tab] ? ui.tab : "home");
+    layout();
+  }
+
+  function layout() {
+    if (!panel) return;
+    if (ui.x == null) { panel.style.right = "8px"; panel.style.bottom = "80px"; panel.style.left = ""; panel.style.top = ""; }
+    else { panel.style.left = ui.x + "px"; panel.style.top = ui.y + "px"; panel.style.right = ""; panel.style.bottom = ""; }
+    winEl.style.display = ui.collapsed ? "none" : "flex";
+    bubbleEl.style.display = ui.collapsed ? "flex" : "none";
+    winEl.style.zoom = ui.scale || 1;
+  }
+
+  function ensureUI() {
+    if (!document.body) return;
+    if (panel && document.body.contains(panel)) return;
+    buildUI();
+  }
+
+  function fmtDur(ms) {
+    ms = Math.max(0, ms);
+    var s = Math.floor(ms / 1000), hh = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); s = s % 60;
+    return (hh ? hh + "ч " : "") + (hh || m ? m + "м " : "") + s + "с";
+  }
+
+  function updateUI() {
+    try {
+      ensureUI();
+      if (!panel) return;
+      for (var i = 0; i < binders.length; i++) binders[i]();
+      if (bubbleEl) bubbleEl.classList.toggle("run", !!cfg.enabled);
+    } catch (e) {}
+  }
+
+  // ---------- публичный API ----------
+  var api = {
+    version: VERSION,
+    cfg: cfg,
+    stats: stats,
+    start: function () {
+      ensureUI();
+      stopFlag = false; cfg.enabled = true;
+      stats.moves = 0; stats.bombs = 0; stats.points = 0; stats.best = 0; stats.startedAt = now();
+      failStreak = 0; errStreak = 0; lastProgress = now(); stuckResets = 0;
+      joinBlockedUntil = 0; refetchAfterBlock = false; gateActive = false; gateRefetchAt = 0; waitReason = "";
+      extra.daily = extra.farm = extra.tasks = extra.wheel = 0;
+      try { localStorage.setItem("faroBot:run", "1"); } catch (e) {}
+      ensureToken(); lockScreen();
+      if (!tick) tick = setInterval(onTick, 15000);
+      log("START v" + VERSION + " · скорость: " + cfg.speed); notify("FaroBot запущен", "ok");
+      updateUI();
+      schedule(200);
+      runExtras();
+      return "started";
+    },
+    stop: function () {
+      stopFlag = true; cfg.enabled = false;
+      if (timer) clearTimeout(timer); timer = null;
+      busy = false;
+      try { localStorage.setItem("faroBot:run", "0"); } catch (e) {}
+      unlockScreen();
+      log("STOP"); notify("FaroBot остановлен", "warn");
+      updateUI();
+      return "stopped";
+    },
+    status: function () {
+      return {
+        version: VERSION, enabled: cfg.enabled, busy: busy, speed: cfg.speed, hasToken: !!ensureToken(),
+        round: lastHarvest && lastHarvest.round && lastHarvest.round.status,
+        score: lastHarvest && lastHarvest.entry && lastHarvest.entry.score,
+        ads: { on: cfg.autoAds, info: adsInfo, progress: adsProgress() },
+        stats: stats, margin: margin, fallMs: fallMs, lastError: lastError,
+      };
+    },
+    speed: function (mode) {
+      if (!SPEEDS[mode]) return "safe | normal | fast";
+      cfg.speed = mode; Object.assign(cfg, SPEEDS[mode]); saveCfg(); updateUI();
+      return mode;
+    },
+    set: function (opts) { Object.assign(cfg, opts); saveCfg(); updateUI(); return cfg; },
+    extras: function () { extra.daily = extra.farm = extra.tasks = extra.wheel = 0; var was = cfg.enabled; cfg.enabled = true; return runExtras().then(function () { cfg.enabled = was; }); },
+    refreshSession: refreshSession,
+    show: function () { ui.collapsed = false; saveUi(); layout(); },
+    hide: function () { ui.collapsed = true; saveUi(); layout(); },
+  };
+
+  window.__FARO_BOT__ = api;
+  ensureUI();
+  setInterval(updateUI, 1000);
+  console.log("%c" + TAG + " v" + VERSION + " готов — панель справа, START на ней", "color:#6f6;font-weight:bold");
+
+  // автопродолжение, если скрипт запущен заново (после перезагрузки страницы)
+  try {
+    if (cfg.autoResume && localStorage.getItem("faroBot:run") === "1") {
+      setTimeout(function () { if (!cfg.enabled) { log("автопродолжение"); api.start(); } }, 2500);
+    }
+  } catch (e) {}
+})();
